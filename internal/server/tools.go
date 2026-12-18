@@ -9,14 +9,17 @@ import (
 func RegisterTools(s *mcpserver.MCPServer, h *ToolHandlers) {
 	s.AddTool(
 		mcp.NewTool("connect_bank_account",
-			mcp.WithDescription("Creates a Plaid Link session and returns a URL for the user to connect their bank account in a browser. After the user completes the flow, the account is automatically linked."),
+			mcp.WithDescription("Creates a Plaid Link session and returns a URL for the user to connect their bank account in a browser. After the user completes the flow, the account is automatically linked. To repair a connection that get_accounts reports as login_required, pass its item_id; linking that bank as a new one is refused as a duplicate."),
+			mcp.WithString("item_id",
+				mcp.Description("The item_id of an existing connection to repair. Omit to link a new bank."),
+			),
 		),
 		h.ConnectBankAccountHandler,
 	)
 
 	s.AddTool(
 		mcp.NewTool("get_accounts",
-			mcp.WithDescription("Returns the user's connected bank accounts with balances and account details."),
+			mcp.WithDescription("Returns the user's connected bank accounts with account details, and the status of each bank connection: ok, login_required (repair it with connect_bank_account and its item_id) or error (the bank can't be read right now)."),
 		),
 		h.GetAccountsHandler,
 	)
