@@ -26,6 +26,9 @@ type PlaidService struct {
 	receiptSvc    *ReceiptService
 	encryptionKey string // optional; empty = no encryption (plain text tokens)
 	redirectURI   string
+
+	webhookURL     string                               // optional; empty = Items get no webhook
+	connectionRepo repository.PlaidConnectionRepository // optional; nil = duplicates can't be removed
 }
 
 func NewPlaidService(
@@ -58,6 +61,19 @@ func NewPlaidService(
 		encryptionKey: encryptionKey,
 		redirectURI:   redirectURI,
 	}
+}
+
+// WithWebhookURL makes Link tokens carry this webhook, and moves existing Items
+// over to it the next time their accounts are read.
+func (s *PlaidService) WithWebhookURL(url string) *PlaidService {
+	s.webhookURL = url
+	return s
+}
+
+// WithConnectionRepo enables RemoveDuplicateConnection.
+func (s *PlaidService) WithConnectionRepo(repo repository.PlaidConnectionRepository) *PlaidService {
+	s.connectionRepo = repo
+	return s
 }
 
 // resolveMerchantID upserts a merchant and returns its ID. Returns nil when
@@ -141,155 +157,6 @@ func extractTransactionLocation(tx plaid.Transaction) *domain.TransactionLocatio
 	return mloc
 }
 
-func (s *PlaidService) CreateLinkToken(ctx context.Context, userID uuid.UUID) (interface{}, error) {
-	req := plaid.NewLinkTokenCreateRequest(
-		"Vero Receipts",
-		"en",
-		[]plaid.CountryCode{plaid.COUNTRYCODE_US},
-		plaid.LinkTokenCreateRequestUser{ClientUserId: userID.String()},
-	)
-	req.SetProducts([]plaid.Products{plaid.PRODUCTS_TRANSACTIONS})
-	if s.redirectURI != "" {
-		req.SetRedirectUri(s.redirectURI)
-	}
-
-	slog.Info("plaid: create_link_token request",
-		"user_id", userID.String(),
-		"products", "transactions",
-		"redirect_uri", s.redirectURI,
-		"country_codes", "US",
-	)
-
-	resp, httpResp, err := s.client.PlaidApi.LinkTokenCreate(ctx).LinkTokenCreateRequest(*req).Execute()
-	if err != nil {
-		var plaidErr plaid.GenericOpenAPIError
-		if errors.As(err, &plaidErr) {
-			httpStatus := 0
-			if httpResp != nil {
-				httpStatus = httpResp.StatusCode
-			}
-			slog.Error("plaid: create_link_token failed",
-				"user_id", userID.String(),
-				"http_status", httpStatus,
-				"plaid_error_body", string(plaidErr.Body()),
-			)
-			return nil, fmt.Errorf("create link token: %w — plaid_error_body: %s", err, string(plaidErr.Body()))
-		}
-		slog.Error("plaid: create_link_token failed (non-plaid error)",
-			"user_id", userID.String(),
-			"error", err.Error(),
-		)
-		return nil, fmt.Errorf("create link token: %w", err)
-	}
-
-	slog.Info("plaid: create_link_token success",
-		"user_id", userID.String(),
-	)
-	return resp, nil
-}
-
-func (s *PlaidService) ExchangePublicToken(ctx context.Context, userID uuid.UUID, publicToken string) (string, error) {
-	req := plaid.NewItemPublicTokenExchangeRequest(publicToken)
-	resp, _, err := s.client.PlaidApi.ItemPublicTokenExchange(ctx).ItemPublicTokenExchangeRequest(*req).Execute()
-	if err != nil {
-		return "", fmt.Errorf("exchange public token: %w", err)
-	}
-
-	accessToken := resp.GetAccessToken()
-	itemID := resp.GetItemId()
-
-	// Check for duplicate Items by comparing account details
-	// Get accounts for the new Item
-	acctReq := plaid.NewAccountsGetRequest(accessToken)
-	acctResp, _, err := s.client.PlaidApi.AccountsGet(ctx).AccountsGetRequest(*acctReq).Execute()
-	if err != nil {
-		return "", fmt.Errorf("get accounts for duplicate check: %w", err)
-	}
-
-	var newInstitutionID string
-	if item := acctResp.GetItem(); item.HasInstitutionId() {
-		newInstitutionID = item.GetInstitutionId()
-	}
-	newAccounts := acctResp.GetAccounts()
-
-	// Check existing Items for this user
-	existingItems, err := s.itemRepo.FindByUserID(ctx, userID)
-	if err != nil {
-		return "", fmt.Errorf("find existing items: %w", err)
-	}
-
-	for _, existingItem := range existingItems {
-		existingAccessToken, err := crypto.DecryptToken(existingItem.AccessToken, s.encryptionKey)
-		if err != nil {
-			continue
-		}
-
-		existingAcctReq := plaid.NewAccountsGetRequest(existingAccessToken)
-		existingAcctResp, _, err := s.client.PlaidApi.AccountsGet(ctx).AccountsGetRequest(*existingAcctReq).Execute()
-		if err != nil {
-			continue
-		}
-
-		var existingInstitutionID string
-		if item := existingAcctResp.GetItem(); item.HasInstitutionId() {
-			existingInstitutionID = item.GetInstitutionId()
-		}
-		existingAccounts := existingAcctResp.GetAccounts()
-
-		// Check if same institution
-		if newInstitutionID != existingInstitutionID {
-			continue
-		}
-
-		// Check for matching accounts (same institution, name, and mask)
-		for _, newAcct := range newAccounts {
-			for _, existingAcct := range existingAccounts {
-				if newAcct.GetName() == existingAcct.GetName() &&
-					newAcct.GetMask() == existingAcct.GetMask() {
-					slog.Warn("duplicate item detected",
-						"user_id", userID,
-						"institution_id", newInstitutionID,
-					)
-					return "", fmt.Errorf("account already linked at this institution")
-				}
-			}
-		}
-	}
-
-	encrypted, err := crypto.EncryptToken(accessToken, s.encryptionKey)
-	if err != nil {
-		return "", fmt.Errorf("encrypt access token: %w", err)
-	}
-
-	item := &domain.PlaidItem{
-		UserID:      userID,
-		ItemID:      itemID,
-		AccessToken: encrypted,
-	}
-	if err := s.itemRepo.Create(ctx, item); err != nil {
-		return "", fmt.Errorf("store plaid item: %w", err)
-	}
-
-	// Persist account masks for transaction↔Square matching. Best-effort.
-	s.syncAccounts(ctx, userID, itemID, accessToken)
-
-	// Mark the user as bank-connected in the users table.
-	if err := s.userRepo.SetBankConnected(ctx, userID, true); err != nil {
-		slog.Error("set bank connected flag", "error", err, "user_id", userID)
-		// Non-fatal: the item was created, the flag is a denormalized convenience
-	}
-
-	// Kick off an initial transaction sync in the background so the cache is
-	// populated immediately rather than waiting for a webhook to arrive.
-	go func() {
-		if _, err := s.ForceSyncForWebhook(context.Background(), itemID); err != nil {
-			slog.Error("initial sync after token exchange", "error", err, "item_id", itemID)
-		}
-	}()
-
-	return itemID, nil
-}
-
 // syncAccounts fetches the Item's accounts from Plaid and persists each with its
 // card mask, keyed by Plaid account_id. Best-effort and nil-safe: skipped when no
 // accountRepo is wired, and failures are logged rather than propagated so they
@@ -305,7 +172,16 @@ func (s *PlaidService) syncAccounts(ctx context.Context, userID uuid.UUID, itemI
 		slog.Error("plaid: accounts get for mask sync", "error", err, "item_id", itemID)
 		return
 	}
-	for _, acct := range resp.GetAccounts() {
+	s.storeAccounts(ctx, userID, itemID, resp.GetAccounts())
+}
+
+// storeAccounts persists an Item's accounts. Best-effort, and a no-op when no
+// accountRepo is wired.
+func (s *PlaidService) storeAccounts(ctx context.Context, userID uuid.UUID, itemID string, accounts []plaid.AccountBase) {
+	if s.accountRepo == nil {
+		return
+	}
+	for _, acct := range accounts {
 		a := &domain.PlaidAccount{
 			AccountID:    acct.GetAccountId(),
 			ItemID:       itemID,
@@ -320,65 +196,6 @@ func (s *PlaidService) syncAccounts(ctx context.Context, userID uuid.UUID, itemI
 			slog.Error("plaid: upsert account mask", "error", err, "account_id", a.AccountID, "item_id", itemID)
 		}
 	}
-}
-
-func (s *PlaidService) GetAccounts(ctx context.Context, userID uuid.UUID) ([]map[string]interface{}, error) {
-	items, err := s.itemRepo.FindByUserID(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	if len(items) == 0 {
-		return []map[string]interface{}{}, nil
-	}
-
-	seen := make(map[string]bool)
-	var allAccounts []map[string]interface{}
-	for _, item := range items {
-		accessToken, err := crypto.DecryptToken(item.AccessToken, s.encryptionKey)
-		if err != nil {
-			slog.Error("decrypt access token", "error", err, "item_id", item.ItemID)
-			continue
-		}
-
-		req := plaid.NewAccountsGetRequest(accessToken)
-		resp, _, err := s.client.PlaidApi.AccountsGet(ctx).AccountsGetRequest(*req).Execute()
-		if err != nil {
-			slog.Error("fetch accounts", "error", err, "item_id", item.ItemID)
-			continue
-		}
-
-		institutionName := "Unknown Institution"
-		respItem := resp.GetItem()
-		if respItem.HasInstitutionId() {
-			instID := respItem.GetInstitutionId()
-			if instID != "" {
-				instReq := plaid.NewInstitutionsGetByIdRequest(instID, []plaid.CountryCode{plaid.COUNTRYCODE_US})
-				instResp, _, instErr := s.client.PlaidApi.InstitutionsGetById(ctx).InstitutionsGetByIdRequest(*instReq).Execute()
-				if instErr == nil {
-					institutionName = instResp.GetInstitution().Name
-				}
-			}
-		}
-
-		for _, acct := range resp.GetAccounts() {
-			accountID := acct.GetAccountId()
-			// Deduplicate — skip if we already added this account ID
-			if seen[accountID] {
-				continue
-			}
-			seen[accountID] = true
-			allAccounts = append(allAccounts, map[string]interface{}{
-				"id":               accountID,
-				"item_id":          item.ItemID,
-				"name":             acct.GetName(),
-				"mask":             acct.GetMask(),
-				"type":             acct.GetType(),
-				"subtype":          acct.GetSubtype(),
-				"institution_name": institutionName,
-			})
-		}
-	}
-	return allAccounts, nil
 }
 
 // DeleteAccount removes the Plaid item associated with the given account ID

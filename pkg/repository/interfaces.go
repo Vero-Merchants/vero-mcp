@@ -30,6 +30,13 @@ type PlaidAccountRepository interface {
 	FindByUserID(ctx context.Context, userID uuid.UUID) ([]domain.PlaidAccount, error)
 }
 
+// PlaidConnectionRepository erases a connection together with everything it
+// synced. PlaidItemRepository.Delete is the ordinary disconnect, which keeps
+// the transactions.
+type PlaidConnectionRepository interface {
+	DeleteConnection(ctx context.Context, userID, rowID uuid.UUID, itemID string, accountIDs []string, beforeCommit func() error) (int64, error)
+}
+
 type ReceiptRepository interface {
 	Create(ctx context.Context, receipt *domain.Receipt) error
 	FindByID(ctx context.Context, id uuid.UUID) (*domain.Receipt, error)

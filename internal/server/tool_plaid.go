@@ -3,25 +3,36 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/Vero-Receipts/vero-mcp/pkg/domain"
 	"github.com/mark3labs/mcp-go/mcp"
+	plaid "github.com/plaid/plaid-go/v29/plaid"
 )
 
 // ConnectBankAccountHandler creates a Plaid Link token and returns a URL
-// for the user to connect their bank account in a browser.
+// for the user to connect their bank account in a browser. With an item_id the
+// session repairs that existing connection.
 func (h *ToolHandlers) ConnectBankAccountHandler(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	result, err := h.PlaidSvc.CreateLinkToken(ctx, h.UserID)
+	itemID := stringArg(req, "item_id")
+
+	var resp *plaid.LinkTokenCreateResponse
+	var err error
+	if itemID == "" {
+		resp, err = h.PlaidSvc.CreateLinkToken(ctx, h.UserID)
+	} else {
+		resp, err = h.PlaidSvc.CreateUpdateLinkToken(ctx, h.UserID, itemID)
+	}
+	if errors.Is(err, domain.ErrNotFound) {
+		return mcp.NewToolResultError("no bank connection with that item_id; use get_accounts to list connections"), nil
+	}
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to create link token: %v", err)), nil
 	}
-
-	resultJSON, _ := json.Marshal(result)
-	var tokenResp struct {
-		LinkToken string `json:"link_token"`
-	}
-	json.Unmarshal(resultJSON, &tokenResp)
+	linkToken := resp.GetLinkToken()
 
 	baseURL, err := h.WebServer.EnsureRunning()
 	if err != nil {
@@ -29,20 +40,24 @@ func (h *ToolHandlers) ConnectBankAccountHandler(ctx context.Context, req mcp.Ca
 	}
 
 	// Register a pending channel to wait for the user to complete Plaid Link.
-	ch := h.WebServer.RegisterLinkWait(tokenResp.LinkToken)
+	ch := h.WebServer.RegisterLinkWait(linkToken)
 
-	linkURL := fmt.Sprintf("%s/plaid/link?token=%s", baseURL, tokenResp.LinkToken)
+	linkURL := fmt.Sprintf("%s/plaid/link?token=%s", baseURL, linkToken)
 
 	// Wait for the user to complete the flow in background (with timeout).
 	go func() {
 		select {
 		case publicToken := <-ch:
-			h.WebServer.CleanupLinkWait(tokenResp.LinkToken)
-			if _, exchangeErr := h.PlaidSvc.ExchangePublicToken(context.Background(), h.UserID, publicToken); exchangeErr != nil {
-				fmt.Printf("exchange error: %v\n", exchangeErr)
+			h.WebServer.CleanupLinkWait(linkToken)
+			if itemID != "" {
+				return // the existing connection was repaired in place
+			}
+			// Logged to stderr: stdout carries the MCP protocol.
+			if _, err := h.PlaidSvc.ExchangePublicToken(context.Background(), h.UserID, publicToken); err != nil {
+				slog.Error("link bank account", "error", err)
 			}
 		case <-time.After(30 * time.Minute):
-			h.WebServer.CleanupLinkWait(tokenResp.LinkToken)
+			h.WebServer.CleanupLinkWait(linkToken)
 		}
 	}()
 
@@ -52,14 +67,15 @@ func (h *ToolHandlers) ConnectBankAccountHandler(ctx context.Context, req mcp.Ca
 	)), nil
 }
 
-// GetAccountsHandler returns the user's connected bank accounts.
+// GetAccountsHandler returns the user's bank accounts and the status of each
+// bank connection.
 func (h *ToolHandlers) GetAccountsHandler(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	accounts, err := h.PlaidSvc.GetAccounts(ctx, h.UserID)
+	accounts, connections, err := h.PlaidSvc.AccountsWithStatus(ctx, h.UserID)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("failed to get accounts: %v", err)), nil
 	}
 
-	data, _ := json.Marshal(map[string]interface{}{"accounts": accounts})
+	data, _ := json.Marshal(map[string]interface{}{"accounts": accounts, "connections": connections})
 	return mcp.NewToolResultText(string(data)), nil
 }
 

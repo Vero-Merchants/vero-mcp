@@ -65,8 +65,8 @@ claude mcp add --transport stdio vero-mcp -- vero-mcp
 
 | Tool | Description |
 |------|-------------|
-| `connect_bank_account` | Opens a browser link for Plaid bank connection |
-| `get_accounts` | Lists connected bank accounts with balances |
+| `connect_bank_account` | Opens a browser link to connect a bank, or to repair an existing connection |
+| `get_accounts` | Lists connected bank accounts and the status of each bank connection |
 | `disconnect_bank_account` | Removes a bank connection |
 | `get_user_context` | Shows user profile and connection status |
 | `get_transactions` | Syncs and returns transactions with filters |
